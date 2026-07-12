@@ -74,7 +74,15 @@ func (r *MaintenanceReconciler) getReadOnlyDesiredPodState(mariadb *mariadbv1alp
 	for i := 0; i < int(mariadb.Spec.Replicas); i++ {
 		if mariadb.IsReplicationEnabled() {
 			if mariadb.Status.CurrentPrimaryPodIndex != nil && *mariadb.Status.CurrentPrimaryPodIndex == i {
-				desiredReadOnlyPodState[i] = desiredReadOnly
+				// Issue #1799: in a multi-cluster REPLICA, the current-primary pod is the PrimaryReplica,
+				// which must stay read_only like the rest of the cluster (only the multi-cluster PRIMARY's
+				// primary pod is writable). IsMultiClusterReplica() flips to false on promotion, so the
+				// new primary becomes writable automatically after a switchover.
+				if mariadb.IsMultiClusterReplica() {
+					desiredReadOnlyPodState[i] = true
+				} else {
+					desiredReadOnlyPodState[i] = desiredReadOnly
+				}
 			} else {
 				desiredReadOnlyPodState[i] = true
 			}
