@@ -698,6 +698,16 @@ mariadb-eu-central: primary=mariadb-eu-central-0, multiClusterPrimary=mariadb-eu
 mariadb-eu-south: primary=mariadb-eu-south-0, multiClusterPrimary=mariadb-eu-central
 ```
 
+> [!IMPORTANT]
+> In topologies with **three or more members** (one primary and two or more replica clusters), the
+> `spec.multiCluster.primary` field must be updated on **every** member, including the replica clusters
+> that are not being promoted and remain replicas. Each replica cluster is then re-homed to replicate
+> directly from the new primary, forming a star topology (`newPrimary -> {each replica}`) rather than a
+> chain through the old primary. Verify each replica's live source with
+> `SHOW ALL SLAVES STATUS\G` (the `multi-cluster` connection's `Master_Host` should point at the new
+> primary). Skipping a replica cluster leaves it chained to the old primary, which breaks replication if
+> the old primary later becomes unavailable.
+
 Check the replication roles to confirm the topology:
 
 ```bash

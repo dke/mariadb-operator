@@ -351,21 +351,30 @@ func (m *multiClusterTopology) configurePrimaryReplica(ctx context.Context, clie
 }
 
 func (m *multiClusterTopology) configurePrimaryReplicaConnection(ctx context.Context, client *sql.Client) error {
-	member := m.mariadb.GetMultiClusterPrimary()
+	return ConfigurePrimaryReplicaConnection(ctx, client, m.mariadb, m.refResolver)
+}
+
+// ConfigurePrimaryReplicaConnection (re)points the multi-cluster replica connection at the current
+// multi-cluster primary via CHANGE MASTER and starts it. It assumes the connection is already stopped.
+// It is used both when a member transitions to PrimaryReplica and when an already-replica cluster must
+// be re-homed to a new primary after a switchover.
+func ConfigurePrimaryReplicaConnection(ctx context.Context, client *sql.Client, mariadb *mariadbv1alpha1.MariaDB,
+	refResolver *refresolver.RefResolver) error {
+	member := mariadb.GetMultiClusterPrimary()
 	if member == nil {
 		return errors.New("unable to find multi-cluster primary member")
 	}
 
-	externalMariaDBRef, err := m.mariadb.Spec.MultiCluster.GetExternalMariaDBRefForMember(*member)
+	externalMariaDBRef, err := mariadb.Spec.MultiCluster.GetExternalMariaDBRefForMember(*member)
 	if err != nil {
 		return fmt.Errorf("error getting ExternalMariaDB reference for member %s: %v", *member, err)
 	}
-	externalMariaDB, err := m.refResolver.ExternalMariaDB(ctx, externalMariaDBRef, m.mariadb.Namespace)
+	externalMariaDB, err := refResolver.ExternalMariaDB(ctx, externalMariaDBRef, mariadb.Namespace)
 	if err != nil {
 		return fmt.Errorf("error getting ExternalMariaDB: %v", err)
 	}
 
-	password, err := m.refResolver.SecretKeyRef(ctx, *externalMariaDB.Spec.PasswordSecretKeyRef, externalMariaDB.Namespace)
+	password, err := refResolver.SecretKeyRef(ctx, *externalMariaDB.Spec.PasswordSecretKeyRef, externalMariaDB.Namespace)
 	if err != nil {
 		return fmt.Errorf("error getting ExternalMariaDB password: %v", err)
 	}

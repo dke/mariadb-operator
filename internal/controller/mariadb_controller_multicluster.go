@@ -188,7 +188,9 @@ func (r *MariaDBReconciler) filterReplicaGtidByDomain(ctx context.Context, domai
 	return nil
 }
 
-// reconfigureReplicaClusterGtids sets up primary replica based on its own gtid_binlog_pos and the one from the primary cluster.
+// reconfigureReplicaClusterGtids sets up the primary replica based on its own gtid_binlog_pos and the one from the primary
+// cluster, and re-points its multi-cluster connection at the current primary so that a switchover re-homes this replica
+// directly to the new primary (star topology) instead of leaving it chained to the old one.
 func (r *MariaDBReconciler) reconfigureReplicaClusterGtids(ctx context.Context, mdb *mariadbv1alpha1.MariaDB, logger logr.Logger) error {
 	if !mdb.IsReplicationEnabled() {
 		return nil
@@ -220,32 +222,40 @@ func (r *MariaDBReconciler) reconfigureReplicaClusterGtids(ctx context.Context, 
 	if err != nil {
 		return fmt.Errorf("error getting gtid_domain_id from external primary: %v", err)
 	}
-	if len(replication.FilterByDomain(binlogPosGtids, *externalDomainId)) > 0 {
-		logger.Info(
-			"External domain ID found in primary replica GTID, skipping reconciliation...",
-			"domain-id", externalDomainId,
-			"gitd", rawBinlogPos,
-		)
-		return nil
-	}
 
-	externalBinlogPos, err := externalPrimaryClient.GtidBinlogPos(ctx)
-	if err != nil {
-		return fmt.Errorf("error getting gtid_binlog_pos from external primary: %v", err)
-	}
-	composedGtid, err := composeGtids(rawBinlogPos, externalBinlogPos)
-	if err != nil {
-		return fmt.Errorf("error composing GTIDs: %v", err)
-	}
-
+	// The multi-cluster replica connection must be stopped both to (optionally) adjust its GTID position and
+	// to re-point it at the (possibly new) primary via CHANGE MASTER below.
 	if err := primaryClient.StopSlave(ctx, sql.WithConnectionName(replicationctrl.MultiClusterReplicaConnectionName)); err != nil {
 		return fmt.Errorf("error stopping primary replica: %v", err)
 	}
-	if err := primaryClient.SetGtidSlavePos(ctx, composedGtid); err != nil {
-		return fmt.Errorf("error setting gtid_slave_pos %s in primary replica: %v", composedGtid, err)
+
+	if len(replication.FilterByDomain(binlogPosGtids, *externalDomainId)) > 0 {
+		// The external primary's domain is already present locally, so the GTID position must not be recomputed.
+		// The connection host is still re-pointed below so that a switchover re-homes this replica.
+		logger.Info(
+			"External domain ID found in primary replica GTID, skipping GTID reconciliation...",
+			"domain-id", externalDomainId,
+			"gitd", rawBinlogPos,
+		)
+	} else {
+		externalBinlogPos, err := externalPrimaryClient.GtidBinlogPos(ctx)
+		if err != nil {
+			return fmt.Errorf("error getting gtid_binlog_pos from external primary: %v", err)
+		}
+		composedGtid, err := composeGtids(rawBinlogPos, externalBinlogPos)
+		if err != nil {
+			return fmt.Errorf("error composing GTIDs: %v", err)
+		}
+		if err := primaryClient.SetGtidSlavePos(ctx, composedGtid); err != nil {
+			return fmt.Errorf("error setting gtid_slave_pos %s in primary replica: %v", composedGtid, err)
+		}
 	}
-	if err := primaryClient.StartSlave(ctx, sql.WithConnectionName(replicationctrl.MultiClusterReplicaConnectionName)); err != nil {
-		return fmt.Errorf("error starting primary replica: %v", err)
+
+	// Re-point the connection at the current multi-cluster primary and start it. This re-homes an
+	// already-replica cluster to a new primary after a switchover, producing a star topology rooted at the
+	// new primary instead of a chain through the old primary. It is idempotent when the primary is unchanged.
+	if err := replicationctrl.ConfigurePrimaryReplicaConnection(ctx, primaryClient, mdb, r.RefResolver); err != nil {
+		return fmt.Errorf("error configuring primary replica connection: %v", err)
 	}
 	return nil
 }
