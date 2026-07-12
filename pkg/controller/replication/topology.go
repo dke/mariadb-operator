@@ -338,9 +338,10 @@ func (m *multiClusterTopology) configurePrimaryReplica(ctx context.Context, clie
 		return fmt.Errorf("error resetting local slave: %v", err)
 	}
 
-	if err := client.DisableReadOnly(ctx); err != nil {
-		return fmt.Errorf("error disabling read_only: %v", err)
-	}
+	// Issue #1799 invariant: this pod is the multi-cluster PrimaryReplica (configurePrimaryReplica is only
+	// reached when IsMultiClusterReplica()), so it must stay read_only — unlike the single-cluster primary
+	// (ConfigurePrimary), we must NOT disable read_only here. The operator's SUPER user bypasses read_only,
+	// so reconcileReplUserSql still applies. On promotion, the IsMultiClusterPrimary branch makes it writable.
 	if err := m.userSqlReconciler.reconcileReplUserSql(ctx, client); err != nil {
 		return fmt.Errorf("error reconciling replication user SQL: %v", err)
 	}

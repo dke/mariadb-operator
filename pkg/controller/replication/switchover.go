@@ -136,9 +136,14 @@ func (r *ReplicationReconciler) reconcileStaleSwitchover(ctx context.Context, re
 		return fmt.Errorf("error unlocking primary: %v", err)
 	}
 
-	logger.Info("Disabling readonly in primary")
-	if err := currentPrimaryClient.DisableReadOnly(ctx); err != nil {
-		return fmt.Errorf("error disabling readonly in primary: %v", err)
+	// Issue #1799 invariant: in a multi-cluster REPLICA, the current-primary pod is the PrimaryReplica and
+	// must stay read_only. Only the multi-cluster PRIMARY's primary pod is writable, so only reset read_only
+	// there. On promotion IsMultiClusterReplica() flips to false, restoring writability automatically.
+	if !req.mariadb.IsMultiClusterReplica() {
+		logger.Info("Disabling readonly in primary")
+		if err := currentPrimaryClient.DisableReadOnly(ctx); err != nil {
+			return fmt.Errorf("error disabling readonly in primary: %v", err)
+		}
 	}
 
 	if err := r.patchStatus(ctx, req.mariadb, func(status *mariadbv1alpha1.MariaDBStatus) {
