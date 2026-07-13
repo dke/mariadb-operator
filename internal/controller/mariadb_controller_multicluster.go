@@ -229,26 +229,42 @@ func (r *MariaDBReconciler) reconfigureReplicaClusterGtids(ctx context.Context, 
 		return fmt.Errorf("error stopping primary replica: %v", err)
 	}
 
+	externalBinlogPos, err := externalPrimaryClient.GtidBinlogPos(ctx)
+	if err != nil {
+		return fmt.Errorf("error getting gtid_binlog_pos from external primary: %v", err)
+	}
+
+	// Determine the position to track from the new primary.
+	var basePos string
 	if len(replication.FilterByDomain(binlogPosGtids, *externalDomainId)) > 0 {
-		// The external primary's domain is already present locally, so the GTID position must not be recomputed.
-		// The connection host is still re-pointed below so that a switchover re-homes this replica.
+		// The external primary's domain is already present locally, so keep the replica's current position
+		// (avoid rewinding the shared domains) rather than recomposing.
+		basePos, err = primaryClient.GtidCurrentPos(ctx)
+		if err != nil {
+			return fmt.Errorf("error getting gtid_current_pos: %v", err)
+		}
 		logger.Info(
-			"External domain ID found in primary replica GTID, skipping GTID reconciliation...",
+			"External domain ID found in primary replica GTID, keeping current position...",
 			"domain-id", externalDomainId,
-			"gitd", rawBinlogPos,
+			"gtid", rawBinlogPos,
 		)
 	} else {
-		externalBinlogPos, err := externalPrimaryClient.GtidBinlogPos(ctx)
-		if err != nil {
-			return fmt.Errorf("error getting gtid_binlog_pos from external primary: %v", err)
-		}
-		composedGtid, err := composeGtids(rawBinlogPos, externalBinlogPos)
+		basePos, err = composeGtids(rawBinlogPos, externalBinlogPos)
 		if err != nil {
 			return fmt.Errorf("error composing GTIDs: %v", err)
 		}
-		if err := primaryClient.SetGtidSlavePos(ctx, composedGtid); err != nil {
-			return fmt.Errorf("error setting gtid_slave_pos %s in primary replica: %v", composedGtid, err)
-		}
+	}
+
+	// Shed domains the new primary cannot serve. A promoted primary is filtered down to its own domain
+	// (filterPrimaryBinlogByDomain), so a re-homing replica that still requests a foreign/purged domain
+	// (e.g. a prior primary's domain, or its own) aborts with error 1236 under GTID strict mode after
+	// repeated switchovers. This mirrors filterReplicaGtidByDomain for the intra-cluster case.
+	servablePos, err := filterGtidToServedDomains(basePos, externalBinlogPos)
+	if err != nil {
+		return fmt.Errorf("error filtering GTID to served domains: %v", err)
+	}
+	if err := primaryClient.SetGtidSlavePos(ctx, servablePos); err != nil {
+		return fmt.Errorf("error setting gtid_slave_pos %s in primary replica: %v", servablePos, err)
 	}
 
 	// Re-point the connection at the current multi-cluster primary and start it. This re-homes an
@@ -316,4 +332,32 @@ func composeGtids(rawGtid, rawExternalGtid string) (string, error) {
 		return "", fmt.Errorf("error parsing external GTID %s: %v", rawExternalGtid, err)
 	}
 	return replication.GtidsToString(*gtid, *externalGtid), nil
+}
+
+// filterGtidToServedDomains returns the GTIDs of rawPos whose replication domain is served by the
+// primary, i.e. present in rawServedPos (the primary's gtid_binlog_pos). Foreign-domain positions the
+// primary cannot serve are dropped: requesting them aborts the slave with error 1236 ("Could not find
+// GTID state") under GTID strict mode, which strands a re-homed replica after repeated multi-cluster
+// switchovers. Empty inputs are treated as an empty GTID set.
+func filterGtidToServedDomains(rawPos, rawServedPos string) (string, error) {
+	parse := func(raw string) ([]replication.Gtid, error) {
+		if raw == "" {
+			return nil, nil
+		}
+		return replication.ParseAllGtids(raw)
+	}
+	posGtids, err := parse(rawPos)
+	if err != nil {
+		return "", fmt.Errorf("error parsing GTID %s: %v", rawPos, err)
+	}
+	servedGtids, err := parse(rawServedPos)
+	if err != nil {
+		return "", fmt.Errorf("error parsing served GTID %s: %v", rawServedPos, err)
+	}
+
+	servedDomains := make([]uint32, 0, len(servedGtids))
+	for _, g := range servedGtids {
+		servedDomains = append(servedDomains, g.DomainID)
+	}
+	return replication.GtidsToString(replication.FilterByDomain(posGtids, servedDomains...)...), nil
 }
